@@ -1,6 +1,6 @@
-# ration_api.py - Flask API wrapper for Mera Ration card lookup
+# app.py — Mera Ration Card Lookup API
 # Credit: Tridev Cyber Warrior
-# Built by Axiom
+# Built for Vercel + Flask
 
 import re
 import json
@@ -26,25 +26,17 @@ MERATION_BASE_URL = "https://meraration.nic.in/onorc/v1"
 CREDIT = "Tridev Cyber Warrior"
 APP_VERSION = "1.0.0"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s"
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("ration_api")
 
 app = Flask(__name__)
 
 # ============================================================
-# HTTP SESSION WITH RETRY (shared, thread-safe-ish)
+# HTTP SESSION
 # ============================================================
 def build_session() -> requests.Session:
     s = requests.Session()
-    retry = Retry(
-        total=3,
-        backoff_factor=0.6,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset(["POST", "GET"]),
-    )
+    retry = Retry(total=3, backoff_factor=0.6, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=frozenset(["POST", "GET"]))
     adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
@@ -61,7 +53,7 @@ def build_session() -> requests.Session:
 SESSION = build_session()
 
 # ============================================================
-# CRYPTO
+# CRYPTO & HELPERS
 # ============================================================
 def meration_encrypt_aadhar(aadhar: str) -> str:
     cipher = AES.new(MERATION_AES_KEY, AES.MODE_CBC, MERATION_AES_IV)
@@ -74,16 +66,9 @@ def normalize_aadhar(raw: str) -> str:
 def valid_aadhar(a: str) -> bool:
     return a.isdigit() and len(a) == 12
 
-# ============================================================
-# CORE LOOKUP
-# ============================================================
 def fetch_ration_card(aadhar: str) -> dict:
     encrypted = meration_encrypt_aadhar(aadhar)
-    resp = SESSION.post(
-        f"{MERATION_BASE_URL}/verifyAadharNumber",
-        json={"aadharNumber": encrypted, "forceUpdate": ""},
-        timeout=20,
-    )
+    resp = SESSION.post(f"{MERATION_BASE_URL}/verifyAadharNumber", json={"aadharNumber": encrypted, "forceUpdate": ""}, timeout=20)
     resp.raise_for_status()
     data = resp.json()
 
@@ -111,8 +96,7 @@ def require_json(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         if not request.is_json:
-            return jsonify({"success": False, "credit": CREDIT,
-                            "error": "Content-Type must be application/json"}), 415
+            return jsonify({"success": False, "credit": CREDIT, "error": "Content-Type must be application/json"}), 415
         return f(*args, **kwargs)
     return wrapper
 
@@ -124,18 +108,15 @@ def error_handler(f):
         except BadRequest as e:
             return jsonify({"success": False, "credit": CREDIT, "error": str(e)}), 400
         except requests.exceptions.Timeout:
-            return jsonify({"success": False, "credit": CREDIT,
-                            "error": "Upstream timeout"}), 504
+            return jsonify({"success": False, "credit": CREDIT, "error": "Upstream timeout"}), 504
         except requests.exceptions.HTTPError as e:
-            return jsonify({"success": False, "credit": CREDIT,
-                            "error": f"Upstream HTTP error: {e.response.status_code}"}), 502
+            code = e.response.status_code if e.response is not None else 502
+            return jsonify({"success": False, "credit": CREDIT, "error": f"Upstream HTTP error: {code}"}), 502
         except requests.exceptions.RequestException as e:
-            return jsonify({"success": False, "credit": CREDIT,
-                            "error": f"Network error: {e}"}), 502
+            return jsonify({"success": False, "credit": CREDIT, "error": f"Network error: {e}"}), 502
         except Exception as e:
             log.exception("Unhandled error")
-            return jsonify({"success": False, "credit": CREDIT,
-                            "error": f"Internal error: {e}"}), 500
+            return jsonify({"success": False, "credit": CREDIT, "error": f"Internal error: {e}"}), 500
     return wrapper
 
 # ============================================================
@@ -148,9 +129,11 @@ def index():
         "credit": CREDIT,
         "version": APP_VERSION,
         "endpoints": {
-            "GET /health": "service health",
+            "GET /": "service info",
+            "GET /health": "health check",
             "GET /credit": "attribution",
-            "POST /api/ration/lookup": "body {\"aadhar\": \"12 digits\"}",
+            "GET /api/ration/lookup/<aadhar>": "GET method for browser testing",
+            "POST /api/ration/lookup": "body {\"aadhar\": \"12 digits\"}"
         },
     })
 
@@ -162,6 +145,20 @@ def health():
 def credit():
     return jsonify({"credit": CREDIT, "note": "Original logic: Tridev Cyber Warrior"})
 
+# NAYA ROUTE: Browser testing ke liye (GET)
+@app.get("/api/ration/lookup/<aadhar>")
+@error_handler
+def api_lookup_get(aadhar):
+    clean_aadhar = normalize_aadhar(aadhar)
+    if not valid_aadhar(clean_aadhar):
+        return jsonify({"success": False, "credit": CREDIT, "error": "Invalid Aadhar (must be 12 digits)"}), 400
+    
+    log.info("GET Lookup request received")
+    result = fetch_ration_card(clean_aadhar)
+    status = 200 if result.get("success") else 422
+    return jsonify(result), status
+
+# PURANA ROUTE: POST method
 @app.post("/api/ration/lookup")
 @require_json
 @error_handler
@@ -170,17 +167,23 @@ def api_lookup():
     aadhar = normalize_aadhar(payload.get("aadhar") or payload.get("aadharNumber") or "")
 
     if not valid_aadhar(aadhar):
-        return jsonify({"success": False, "credit": CREDIT,
-                        "error": "Invalid Aadhar (must be 12 digits)"}), 400
+        return jsonify({"success": False, "credit": CREDIT, "error": "Invalid Aadhar (must be 12 digits)"}), 400
 
-    log.info("Lookup request received (aadhar masked)")
+    log.info("POST Lookup request received")
     result = fetch_ration_card(aadhar)
     status = 200 if result.get("success") else 422
     return jsonify(result), status
 
 # ============================================================
-# ENTRY
+# ERROR HANDLERS
 # ============================================================
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify({"success": False, "credit": CREDIT, "error": "Endpoint not found. Check your URL."}), 404
+
+@app.errorhandler(405)
+def method_not_allowed(e):
+    return jsonify({"success": False, "credit": CREDIT, "error": "Method not allowed. Check if you should use GET or POST."}), 405
+
 if __name__ == "__main__":
-    log.info("Starting Ration API — credit: %s", CREDIT)
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="0.0.0.0", port=5000)
